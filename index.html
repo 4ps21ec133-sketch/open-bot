@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenBot Vision</title>
+<style>
+  :root { --bg:#10141a; --card:#1b222c; --fg:#e8edf3; --mut:#8a96a6; --acc:#3ddc97; --bad:#ff5d6c; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,sans-serif; background:var(--bg); color:var(--fg); padding:12px; max-width:900px; margin-inline:auto; }
+  h1 { font-size:18px; margin:0 0 10px; }
+  .card { background:var(--card); border-radius:12px; padding:12px; margin-bottom:10px; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  button { background:var(--acc); color:#06210f; border:0; border-radius:10px; padding:10px 14px; font-size:15px; font-weight:600; }
+  button.off { background:var(--bad); color:#fff; }
+  button:disabled { opacity:.4; }
+  select, input[type=range] { font-size:15px; }
+  #stage { position:relative; width:100%; background:#000; border-radius:10px; overflow:hidden; }
+  video, canvas { width:100%; display:block; }
+  canvas { position:absolute; left:0; top:0; height:100%; }
+  .mut { color:var(--mut); font-size:13px; }
+  #info { font-family:monospace; font-size:13px; color:var(--mut); }
+</style>
+</head>
+<body>
+<h1>OpenBot Vision</h1>
+
+<div class="card">
+  <div class="row">
+    <button id="bCam">1. Start camera + AI</button>
+    <button id="bBle" disabled>2. Connect robot</button>
+    <button id="bFollow" disabled>3. Follow: OFF</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label>Follow
+      <select id="cls">
+        <option value="person">person</option>
+        <option value="sports ball">sports ball</option>
+        <option value="bottle">bottle</option>
+        <option value="cup">cup</option>
+        <option value="cat">cat</option>
+        <option value="dog">dog</option>
+        <option value="chair">chair</option>
+      </select>
+    </label>
+    <label>Max speed <span id="spdv">120</span>
+      <input id="spd" type="range" min="40" max="255" value="120">
+    </label>
+    <label>Target size <span id="szv">45</span>%
+      <input id="sz" type="range" min="15" max="85" value="45">
+    </label>
+  </div>
+  <div id="info">Idle</div>
+</div>
+
+<div class="card">
+  <div id="stage"><video id="vid" playsinline muted autoplay></video><canvas id="cv"></canvas></div>
+  <p class="mut">Mount the phone on the robot and open this page on it. The RC remote still works: the firmware lets stick movement override this page.</p>
+</div>
+
+<!-- TensorFlow.js + COCO-SSD (pinned versions) -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script>
+const SERVICE = "61653dc3-4021-4d1e-ba83-8b4eec61d613";
+const RX = "06386c14-86ea-4d71-811c-48f97c58f8c9";
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder();
+let model, rx, device, hbTimer, ctlTimer, following = false;
+let cmd = [0, 0], lastSent = 0;
+
+function info(s) { $("info").textContent = s; }
+
+// ---------- Camera + model ----------
+$("bCam").onclick = async () => {
+  try {
+    info("Starting camera...");
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "environment", width: { ideal: 640 }, height: { ideal: 480 } }, audio: false
+    });
+    $("vid").srcObject = stream;
+    await $("vid").play();
+    info("Loading AI model...");
+    model = await cocoSsd.load({ base: "lite_mobilenet_v2" });
+    $("bBle").disabled = false;
+    $("bFollow").disabled = false;
+    $("bCam").disabled = true;
+    info("Ready");
+    loop();
+  } catch (e) { info("Error: " + e.message); }
+};
+
+async function loop() {
+  const v = $("vid"), c = $("cv");
+  if (c.width !== v.videoWidth) { c.width = v.videoWidth; c.height = v.videoHeight; }
+  const ctx = c.getContext("2d");
+  const t0 = performance.now();
+  const preds = await model.detect(v);
+  ctx.clearRect(0, 0, c.width, c.height);
+  ctx.lineWidth = 3; ctx.font = "16px sans-serif";
+
+  const want = $("cls").value;
+  let best = null;
+  for (const p of preds) {
+    const [x, y, w, h] = p.bbox;
+    const isTarget = p.class === want && p.score > 0.5;
+    ctx.strokeStyle = isTarget ? "#3ddc97" : "#6aa9ff";
+    ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.fillText(p.class + " " + Math.round(p.score * 100) + "%", x + 4, y + 18);
+    if (isTarget && (!best || w * h > best.bbox[2] * best.bbox[3])) best = p;
+  }
+
+  let l = 0, r = 0, msg = "no target";
+  if (best) {
+    const [x, y, w, h] = best.bbox;
+    const cx = (x + w / 2) / c.width;              // 0..1
+    const err = (cx - 0.5) * 2;                    // -1 (left) .. +1 (right)
+    const size = h / c.height;                     // how tall the target is in frame
+    const goal = $("sz").value / 100;
+    const maxS = +$("spd").value;
+
+    let fwd = (goal - size) * 2.5;                 // too small -> go forward, too big -> back off
+    if (Math.abs(goal - size) < 0.05) fwd = 0;     // dead zone
+    fwd = Math.max(-0.6, Math.min(1, fwd));
+    let turn = Math.abs(err) < 0.08 ? 0 : err * 0.9;
+
+    l = Math.round(Math.max(-1, Math.min(1, fwd + turn)) * maxS);
+    r = Math.round(Math.max(-1, Math.min(1, fwd - turn)) * maxS);
+    msg = "target err " + err.toFixed(2) + " size " + size.toFixed(2);
+  }
+  cmd = following ? [l, r] : [0, 0];
+  info((rx ? "BLE on" : "BLE off") + " | follow " + (following ? "ON" : "OFF") +
+       " | " + msg + " | L " + cmd[0] + " R " + cmd[1] +
+       " | " + Math.round(performance.now() - t0) + " ms");
+  requestAnimationFrame(loop);
+}
+
+// ---------- BLE ----------
+async function send(m) {
+  if (!rx) return;
+  try { await rx.writeValueWithoutResponse(enc.encode(m)); } catch (e) { info("BLE write: " + e.message); }
+}
+
+$("bBle").onclick = async () => {
+  if (device && device.gatt.connected) { await send("c0,0\n"); device.gatt.disconnect(); return; }
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    device.addEventListener("gattserverdisconnected", () => {
+      clearInterval(hbTimer); clearInterval(ctlTimer); rx = null;
+      $("bBle").textContent = "2. Connect robot"; $("bBle").className = "";
+    });
+    const server = await device.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    rx = await svc.getCharacteristic(RX);
+    await send("f\n");
+    await send("h2000\n");
+    hbTimer = setInterval(() => send("h2000\n"), 500);
+    ctlTimer = setInterval(() => send("c" + cmd[0] + "," + cmd[1] + "\n"), 100);
+    $("bBle").textContent = "Disconnect robot"; $("bBle").className = "off";
+  } catch (e) { info("BLE: " + e.message); }
+};
+
+$("bFollow").onclick = () => {
+  following = !following;
+  $("bFollow").textContent = "3. Follow: " + (following ? "ON" : "OFF");
+  $("bFollow").className = following ? "off" : "";
+  if (!following) { cmd = [0, 0]; send("c0,0\n"); }
+};
+
+$("spd").oninput = () => $("spdv").textContent = $("spd").value;
+$("sz").oninput = () => $("szv").textContent = $("sz").value;
+document.addEventListener("visibilitychange", () => { if (document.hidden) { following = false; cmd = [0, 0]; } });
+
+if (!navigator.bluetooth) info("Web Bluetooth not supported: use Chrome on Android");
+</script>
+</body>
+</html>
