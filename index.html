@@ -28,6 +28,7 @@ td,th{padding:5px;text-align:center;border-bottom:1px solid #2c3b4a}
 </style></head>
 <body>
 <h1>AI AUTONOMOUS ROBOT (OpenBot ESP32)</h1>
+<div id="env" class="card small" style="white-space:pre-wrap">Checking browser...</div>
 <div class="card btns">
   <button id="estop">EMERGENCY STOP</button>
   <button id="startBtn">START CAMERA</button>
@@ -232,6 +233,7 @@ let stream=null,track=null;
 let camOK=false,aiOK=false,starting=false,lastVF=0,lastT=-1;
 let W=640,H=360,G=null,MAP=null,wakeLock=null,tiltEst=null;
 let mode="REMOTE";                 // REMOTE | AUTO | ESTOP | TEST
+let bleErr="",bleErrAt=0;
 let chr=null,txc=null,bleDev=null,bleMsg="",bleBusy=false,q=[],writing=false,lastCmd=null,lastCmdAt=0,lastHbAt=0,lastSent="--",lastEstop=0,schedPrev=0;
 let last=null,clearStreak=0,fps=0,logLines=[];
 const frame=document.createElement("canvas"),fctx=frame.getContext("2d",{willReadFrequently:true});
@@ -378,6 +380,7 @@ async function connectBLE(all){
     chr=null;txc=null;
     if(e&&e.name==="NotFoundError")log("BLE: no device chosen. If the robot is not listed, power-cycle the ESP32, close the OpenBot app / nRF Connect, and try SCAN ALL BLE");
     else log("BLE failed: "+(e&&e.message||e));
+    bleErr=(e&&e.name==="NotFoundError")?"no device chosen / robot not found":String(e&&e.message||e);bleErrAt=Date.now();
   }
   finally{bleBusy=false;bleMsg="";}
 }
@@ -986,7 +989,8 @@ function ui(){
     const age=last?Date.now()-last.t:99999,paused=(mode==="AUTO"||mode==="TEST")&&Date.now()<nav.armAt;
     setT("sAI",paused?"PAUSED (moving/settling)":age>CFG.MAX_AGE?"STALE "+(age/1000).toFixed(1)+"s":"OK "+fps.toFixed(1)+" fps",paused?"warn":age>CFG.MAX_AGE?"bad":"ok");
   }
-  setT("sBle",chr?"Connected":(bleMsg||"Disconnected"),chr?"ok":bleMsg?"warn":"bad");
+  const bleFail=!chr&&!bleMsg&&bleErr&&Date.now()-bleErrAt<30000;
+  setT("sBle",chr?"Connected":(bleMsg||(bleFail?"FAILED: "+bleErr:"Disconnected")),chr?"ok":bleMsg?"warn":"bad");
   setT("sMode",mode==="AUTO"?"AUTONOMOUS":mode==="ESTOP"?"E-STOP":mode==="TEST"?"TURN TEST":"REMOTE",mode==="AUTO"?"ok":mode==="ESTOP"?"bad":"warn");
   setT("sNav",(mode==="AUTO"||mode==="TEST")?nav.s+(nav.s==="TURN"?" "+nav.dir+" "+nav.prog.toFixed(0)+"\u00b0/"+CFG.TURN_DEG+"\u00b0":""):"--",nav.s==="FAULT"?"bad":nav.s==="TURN"?"warn":"ok");
   setT("sGyro",gyroFresh()?"OK "+gyro.rate.toFixed(1)+"\u00b0/s":"NO DATA",gyroFresh()?"ok":"bad");
@@ -1058,6 +1062,23 @@ bind("lineBtn","BLACK LINE REQUIRED",toggleLine);
 $("estop").addEventListener("pointerdown",emergencyStop);
 $("estop").addEventListener("click",emergencyStop);
 updateLineBtn();
+(async function envCheck(){
+  const lines=[];let bad=false;
+  const ua=navigator.userAgent;
+  const secure=window.isSecureContext;
+  lines.push((secure?"OK  ":"FAIL")+"  Secure page (HTTPS): "+(secure?"yes":"NO - opened as "+location.protocol+" - Bluetooth and camera are blocked"));
+  if(!secure)bad=true;
+  const hasBT=!!navigator.bluetooth;
+  lines.push((hasBT?"OK  ":"FAIL")+"  Web Bluetooth: "+(hasBT?"supported":"NOT supported - use Chrome on Android (not iPhone, Firefox, or an in-app browser)"));
+  if(!hasBT)bad=true;
+  if(hasBT&&navigator.bluetooth.getAvailability){
+    try{const a=await navigator.bluetooth.getAvailability();lines.push((a?"OK  ":"FAIL")+"  Phone Bluetooth: "+(a?"on":"OFF or unavailable - turn Bluetooth on"));if(!a)bad=true;}catch(e){}
+  }
+  lines.push((navigator.mediaDevices?"OK  ":"FAIL")+"  Camera API: "+(navigator.mediaDevices?"available":"needs HTTPS"));
+  lines.push("Browser: "+ua.slice(0,100));
+  const el=$("env");el.textContent=lines.join("\n");el.style.color=bad?"#ff8a80":"#9fb0c0";
+  log("ENV: "+lines.slice(0,3).join(" / "));
+})();
 loop();
 log("Ready. Serve over HTTPS. Close the OpenBot app / nRF Connect first (the ESP32 accepts one phone). Order: START CAMERA, CONNECT ESP32 (pick 'OpenBot ZK5AD'), TEST LEFT/RIGHT TURN with the wheels lifted, then AUTONOMOUS MODE.");
 </script>
