@@ -362,8 +362,11 @@ async function connectBLE(all){
       }
     }
     if(err){
-      if(/service/i.test(err.message||""))throw new Error("this device has no OpenBot service - wrong device? ("+err.message+")");
-      throw err;
+      const nm=err.name||"Error";
+      let hint="";
+      if(nm==="NotFoundError")hint=" -> connected, but this device does not expose the OpenBot service: wrong device picked, stale Android Bluetooth cache, or a different sketch is flashed";
+      else if(nm==="NetworkError")hint=" -> the link dropped right after connecting: reset the ESP32, toggle phone Bluetooth off/on, move closer";
+      throw new Error(nm+": "+err.message+hint);
     }
     try{
       txc=await svc.getCharacteristic(CFG.CHAR_TX);
