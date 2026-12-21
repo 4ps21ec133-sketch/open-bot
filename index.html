@@ -12,9 +12,9 @@ button{padding:14px 8px;border:0;border-radius:8px;background:#1685d5;color:#fff
 button:active{filter:brightness(1.3)}
 button:disabled{opacity:.45}
 #estop{grid-column:1/3;background:#d32f2f;font-size:18px;padding:18px}
-#remoteBtn,#calBtn,#tL,#tR,#lineBtn{background:#586673}
+#remoteBtn,#calBtn,#tL,#tR,#lineBtn,#scanAllBtn{background:#586673}
 #calBtn,#lineBtn{grid-column:1/3;font-size:13px}
-#tL,#tR{font-size:13px}
+#tL,#tR,#scanAllBtn{font-size:13px}
 #view{position:relative;width:100%;aspect-ratio:16/9;background:#000;border-radius:8px;overflow:hidden}
 video,canvas{position:absolute;inset:0;width:100%;height:100%}
 .chips{display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:13px}
@@ -36,6 +36,7 @@ td,th{padding:5px;text-align:center;border-bottom:1px solid #2c3b4a}
   <button id="remoteBtn">REMOTE MODE</button>
   <button id="tL">TEST LEFT TURN</button>
   <button id="tR">TEST RIGHT TURN</button>
+  <button id="scanAllBtn">SCAN ALL BLE (if robot not listed)</button>
   <button id="calBtn">CALIBRATE FOV (box on floor, centred, 3 m ahead)</button>
   <button id="lineBtn">BLACK LINE REQUIRED: OFF</button>
 </div>
@@ -149,6 +150,7 @@ const CFG={
   CHAR_RX:"06386c14-86ea-4d71-811c-48f97c58f8c9",   // this page -> ESP32 (write)
   CHAR_TX:"9bf1103b-834c-47cf-b149-c9e4bcf778a7",   // ESP32 -> this page (notifications)
   ROBOT_NAME_PREFIX:"OpenBot",                       // device name filter (the service UUID is also accepted)
+  BLE_RETRIES:3,                  // GATT connect attempts (Android Chrome often fails the first one)
   SPEED_FWD:150,                  // motor command for FORWARD, 0-255 (sent as c<left>,<right>)
   SPEED_TURN:140,                 // motor command for the in-place avoidance turn, 0-255
   HB_MS:200,                      // heartbeat period: the page sends h<HB_TIMEOUT> this often
@@ -230,7 +232,7 @@ let stream=null,track=null;
 let camOK=false,aiOK=false,starting=false,lastVF=0,lastT=-1;
 let W=640,H=360,G=null,MAP=null,wakeLock=null,tiltEst=null;
 let mode="REMOTE";                 // REMOTE | AUTO | ESTOP | TEST
-let chr=null,txc=null,bleDev=null,q=[],writing=false,lastCmd=null,lastCmdAt=0,lastHbAt=0,lastSent="--",lastEstop=0,schedPrev=0;
+let chr=null,txc=null,bleDev=null,bleMsg="",bleBusy=false,q=[],writing=false,lastCmd=null,lastCmdAt=0,lastHbAt=0,lastSent="--",lastEstop=0,schedPrev=0;
 let last=null,clearStreak=0,fps=0,logLines=[];
 const frame=document.createElement("canvas"),fctx=frame.getContext("2d",{willReadFrequently:true});
 const mcv=document.createElement("canvas"),mctx=mcv.getContext("2d");
@@ -323,28 +325,61 @@ function onBleData(e){
     if(s)log("ESP32: "+s);
   }catch(err){}
 }
-async function connectBLE(){
+function onBleDisconnected(){
+  chr=null;txc=null;q=[];mode="REMOTE";navReset();lastCmd=null;bleBusy=false;
+  log("BLE disconnected - the ESP32 stops by itself");
+}
+// all=true: show every BLE device (use it when the robot is not in the normal list)
+async function connectBLE(all){
+  if(bleBusy)return;
+  bleBusy=true;
+  let dev=null;
   try{
-    if(!window.isSecureContext||!navigator.bluetooth)throw new Error("Web Bluetooth needs HTTPS + Android Chrome");
-    setT("sBle","Searching...","warn");
-    const dev=await navigator.bluetooth.requestDevice({
-      filters:[{services:[CFG.SERVICE]},{namePrefix:CFG.ROBOT_NAME_PREFIX}],optionalServices:[CFG.SERVICE]});
+    if(!window.isSecureContext||!navigator.bluetooth)throw new Error("Web Bluetooth needs HTTPS + Android Chrome (not file:// and not http://)");
+    if(bleDev&&bleDev.gatt&&bleDev.gatt.connected){try{bleDev.gatt.disconnect();}catch(e){}}
+    bleMsg="Searching...";
+    const opts=(all===true)
+      ?{acceptAllDevices:true,optionalServices:[CFG.SERVICE]}
+      :{filters:[{services:[CFG.SERVICE]},{namePrefix:CFG.ROBOT_NAME_PREFIX}],optionalServices:[CFG.SERVICE]};
+    dev=await navigator.bluetooth.requestDevice(opts);
     bleDev=dev;
-    dev.addEventListener("gattserverdisconnected",()=>{chr=null;txc=null;q=[];mode="REMOTE";navReset();lastCmd=null;log("BLE disconnected - the ESP32 stops by itself");});
-    const srv=await dev.gatt.connect();
-    const svc=await srv.getPrimaryService(CFG.SERVICE);
-    const rx=await svc.getCharacteristic(CFG.CHAR_RX);
+    dev.ongattserverdisconnected=onBleDisconnected;
+    log("BLE device chosen: "+(dev.name||dev.id));
+    let svc=null,rx=null,err=null;
+    for(let i=1;i<=CFG.BLE_RETRIES;i++){
+      try{
+        bleMsg="Connecting "+i+"/"+CFG.BLE_RETRIES+"...";
+        const srv=await dev.gatt.connect();
+        svc=await srv.getPrimaryService(CFG.SERVICE);
+        rx=await svc.getCharacteristic(CFG.CHAR_RX);
+        err=null;break;
+      }catch(e){
+        err=e;log("BLE attempt "+i+" failed: "+e.message);
+        try{dev.gatt.disconnect();}catch(x){}
+        await sleep(800);
+      }
+    }
+    if(err){
+      if(/service/i.test(err.message||""))throw new Error("this device has no OpenBot service - wrong device? ("+err.message+")");
+      throw err;
+    }
     try{
       txc=await svc.getCharacteristic(CFG.CHAR_TX);
       await txc.startNotifications();
       txc.addEventListener("characteristicvaluechanged",onBleData);
     }catch(e){txc=null;log("Notifications not available: "+e.message);}
     chr=rx;
-    mode="REMOTE";navReset();lastCmd=null;q=[];lastHbAt=0;lastCmdAt=0;
-    log("BLE connected: "+dev.name);
+    mode="REMOTE";navReset();lastCmd=null;q=[];lastCmdAt=0;
+    log("BLE connected: "+(dev.name||dev.id));
     enqueueRaw("f\n");
+    enqueueRaw("h"+CFG.HB_TIMEOUT+"\n");lastHbAt=Date.now();   // first heartbeat right away: the ESP32 ignores everything until it arrives
     enqueue("REMOTE");
-  }catch(e){chr=null;txc=null;log("BLE failed: "+e.message);}
+  }catch(e){
+    chr=null;txc=null;
+    if(e&&e.name==="NotFoundError")log("BLE: no device chosen. If the robot is not listed, power-cycle the ESP32, close the OpenBot app / nRF Connect, and try SCAN ALL BLE");
+    else log("BLE failed: "+(e&&e.message||e));
+  }
+  finally{bleBusy=false;bleMsg="";}
 }
 function enqueueRaw(m){
   if(!chr)return;
@@ -951,7 +986,7 @@ function ui(){
     const age=last?Date.now()-last.t:99999,paused=(mode==="AUTO"||mode==="TEST")&&Date.now()<nav.armAt;
     setT("sAI",paused?"PAUSED (moving/settling)":age>CFG.MAX_AGE?"STALE "+(age/1000).toFixed(1)+"s":"OK "+fps.toFixed(1)+" fps",paused?"warn":age>CFG.MAX_AGE?"bad":"ok");
   }
-  setT("sBle",chr?"Connected":"Disconnected",chr?"ok":"bad");
+  setT("sBle",chr?"Connected":(bleMsg||"Disconnected"),chr?"ok":bleMsg?"warn":"bad");
   setT("sMode",mode==="AUTO"?"AUTONOMOUS":mode==="ESTOP"?"E-STOP":mode==="TEST"?"TURN TEST":"REMOTE",mode==="AUTO"?"ok":mode==="ESTOP"?"bad":"warn");
   setT("sNav",(mode==="AUTO"||mode==="TEST")?nav.s+(nav.s==="TURN"?" "+nav.dir+" "+nav.prog.toFixed(0)+"\u00b0/"+CFG.TURN_DEG+"\u00b0":""):"--",nav.s==="FAULT"?"bad":nav.s==="TURN"?"warn":"ok");
   setT("sGyro",gyroFresh()?"OK "+gyro.rate.toFixed(1)+"\u00b0/s":"NO DATA",gyroFresh()?"ok":"bad");
@@ -1012,7 +1047,8 @@ document.addEventListener("visibilitychange",()=>{if(document.hidden&&(mode==="A
 // ---------- buttons ----------
 function bind(id,name,fn){$(id).addEventListener("click",()=>{log("Button: "+name);fn();});}
 bind("startBtn","START CAMERA",startCamera);
-bind("connectBtn","CONNECT ESP32",connectBLE);
+bind("connectBtn","CONNECT ESP32",()=>connectBLE(false));
+bind("scanAllBtn","SCAN ALL BLE",()=>connectBLE(true));
 bind("autoBtn","AUTONOMOUS MODE",goAuto);
 bind("remoteBtn","REMOTE MODE",goRemote);
 bind("calBtn","CALIBRATE FOV",calibrate);
