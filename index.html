@@ -5,64 +5,76 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Robot</title>
 <style>
-  body { font-family: sans-serif; background:#111; color:#eee; margin:0; padding:12px; text-align:center; }
-  video, canvas.view { width:100%; max-width:420px; border-radius:8px; }
-  button { font-size:18px; padding:14px 18px; margin:4px; border:0; border-radius:8px; background:#2d6cdf; color:#fff; }
+  body { font-family:sans-serif; background:#111; color:#eee; margin:0; padding:12px; text-align:center; touch-action:manipulation; }
+  canvas { width:100%; max-width:420px; border-radius:8px; }
+  button { font-size:17px; padding:13px 16px; margin:4px; border:0; border-radius:8px; background:#2d6cdf; color:#fff; user-select:none; }
   button:disabled { opacity:.4; }
   #stop { background:#c62828; }
   .zones { display:flex; max-width:420px; margin:8px auto; gap:4px; }
-  .zones div { flex:1; padding:10px 0; background:#2e7d32; border-radius:6px; }
+  .zones div { flex:1; padding:10px 0; background:#444; border-radius:6px; }
   label { display:block; margin:8px 0; }
   input[type=range] { width:80%; max-width:320px; }
-  #action { font-size:28px; margin:8px; }
+  #action { font-size:28px; margin:6px; }
+  .pad button { touch-action:none; }
 </style>
 </head>
 <body>
-<h2>AI Robot</h2>
-<video id="video" autoplay playsinline muted></video>
-<canvas id="view" class="view" width="320" height="240"></canvas>
+<video id="video" autoplay playsinline muted style="position:absolute;width:1px;height:1px;opacity:0"></video>
+<canvas id="view" width="160" height="120"></canvas>
 <div class="zones"><div id="zl">L</div><div id="zc">C</div><div id="zr">R</div></div>
 <div id="action">STOP</div>
-<div id="status">Loading AI model...</div>
+<div id="status">Starting camera...</div>
 
 <button id="connect">Connect robot</button>
+<button id="learn">Learn floor</button>
 <button id="start" disabled>Start auto</button>
 <button id="stop">STOP</button>
 
-<label><input type="checkbox" id="dry"> Test mode (show decisions, do not move)</label>
-<label>Clear road needed to go forward (%): <span id="tv"></span><br><input type="range" id="threshold" min="20" max="90" step="5" value="50"></label>
-<label>Road edge sensitivity: <span id="sv"></span><br><input type="range" id="sens" min="0.01" max="0.12" step="0.005" value="0.04"></label>
-<label>Forward step (ms): <span id="fv"></span><br><input type="range" id="fwd" min="150" max="800" step="50" value="350"></label>
-<label>Turn step (ms): <span id="nv"></span><br><input type="range" id="turn" min="100" max="600" step="50" value="250"></label>
+<p>Motor test (press and hold)</p>
+<div class="pad">
+  <button data-cmd="FORWARD">Forward</button><br>
+  <button data-cmd="LEFT">Left</button>
+  <button data-cmd="REVERSE">Reverse</button>
+  <button data-cmd="RIGHT">Right</button>
+</div>
+
+<label><input type="checkbox" id="dry"> Test mode (do not move)</label>
+<label>Clear road needed (%): <span id="nv"></span><br><input type="range" id="need" min="20" max="90" step="5" value="50"></label>
+<label>Floor colour tolerance: <span id="tv"></span><br><input type="range" id="tol" min="1.5" max="6" step="0.25" value="3"></label>
 
 <script type="module">
 const SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
 const CHAR    = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";
+const W = 160, H = 120;
 
 const $ = id => document.getElementById(id);
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const canvas = document.createElement("canvas");
-canvas.width = 320; canvas.height = 240;
+const video = $("video");
+const ctx = $("view").getContext("2d", { willReadFrequently: true });
 
-let characteristic = null, depth = null, RawImage = null;
-let running = false, run = 0, turning = null, lastAction = null;
-let queue = Promise.resolve();
+let characteristic = null, floor = null, pixels = null;
+let running = false, held = null;
+let state = { turning: null, reverseUntil: 0 };
 
-for (const [s, o] of [["threshold","tv"],["sens","sv"],["fwd","fv"],["turn","nv"]]) {
+for (const [s, o] of [["need","nv"],["tol","tv"]]) {
   const show = () => $(o).textContent = $(s).value;
   $(s).oninput = show; show();
 }
+const status = text => $("status").textContent = text;
+const ready = () => $("start").disabled = !(floor && (characteristic || $("dry").checked));
 
-function status(text) { $("status").textContent = text; }
-function ready() { $("start").disabled = !(depth && (characteristic || $("dry").checked)); }
-$("dry").onchange = () => { halt(); ready(); };
-
-// ---------- BLE (writes are queued so they never overlap) ----------
+// ---------- BLE ----------
+let queue = Promise.resolve(), pending = 0, lastCmd = "", lastAt = 0;
 function send(cmd) {
-  if (!characteristic) return Promise.resolve();
+  if (!characteristic) return;
+  pending++; lastCmd = cmd; lastAt = performance.now();
   const data = new TextEncoder().encode(cmd);
-  queue = queue.catch(() => {}).then(() => characteristic.writeValueWithResponse(data));
-  return queue;
+  queue = queue.then(() => characteristic?.writeValueWithResponse(data))
+               .catch(e => status("Send failed: " + e.message))
+               .finally(() => pending--);
+}
+// Send at once when the command changes, otherwise repeat every 100 ms
+function keep(cmd) {
+  if (pending === 0 && (cmd !== lastCmd || performance.now() - lastAt >= 100)) send(cmd);
 }
 
 $("connect").onclick = async () => {
@@ -77,142 +89,124 @@ $("connect").onclick = async () => {
   } catch (e) { status("Bluetooth: " + e.message); }
 };
 
-// ---------- CLEAR ROAD ----------
-// Floor gets steadily farther as we look up the picture. An obstacle stands
-// upright, so its depth stops changing: that is where the road ends.
-function columnClear(d, w, h, x, minDrop, range) {
-  const bottom = h * 0.95 | 0, top = h * 0.45 | 0;
-  const win = Math.max(2, h * 0.08 | 0);
-  const at = y => {                            // average 3 rows to reduce noise
-    return (d[(y - 1) * w + x] + d[y * w + x] + d[(y + 1) * w + x]) / 3;
-  };
-  let y = bottom;
-  while (y > top && (at(y) - at(y - win)) / range >= minDrop) y -= 2;
-  return Math.min(1, (bottom - y) / (bottom - top));
+// ---------- FLOOR COLOUR ----------
+// Brightness + two colour values for the pixel at index i
+function ycc(p, i) {
+  const r = p[i], g = p[i + 1], b = p[i + 2];
+  return [0.299*r + 0.587*g + 0.114*b, -0.169*r - 0.331*g + 0.5*b, 0.5*r - 0.419*g - 0.081*b];
 }
 
-// Returns [left, centre, right] clear road in percent, plus each column for drawing
-function roadClear(d, w, h, minDrop) {
-  let min = Infinity, max = -Infinity;
-  for (const v of d) { if (v < min) min = v; if (v > max) max = v; }
-  const range = max - min || 1;
+// Learn from the bottom middle of the picture (must be clear floor)
+function learnFloor(p) {
+  const sum = [0,0,0], sq = [0,0,0]; let n = 0;
+  for (let y = H*0.75|0; y < H; y++)
+    for (let x = W*0.25|0; x < W*0.75; x++) {
+      ycc(p, (y*W + x)*4).forEach((v, k) => { sum[k] += v; sq[k] += v*v; });
+      n++;
+    }
+  const mean = sum.map(v => v/n);
+  // minimum spread so a very plain floor is not judged too strictly
+  const dev = sq.map((v, k) => Math.max(Math.sqrt(Math.max(0, v/n - mean[k]**2)), [14,5,5][k]));
+  return { mean, dev };
+}
 
+function isFloor(p, i, f, tol) {
+  const r = p[i], g = p[i + 1], b = p[i + 2];
+  const y = 0.299*r + 0.587*g + 0.114*b;
+  const cb = -0.169*r - 0.331*g + 0.5*b;
+  const cr = 0.5*r - 0.419*g - 0.081*b;
+  return Math.abs(y - f.mean[0])  < f.dev[0]*tol*1.5 &&   // allow for shadows
+         Math.abs(cb - f.mean[1]) < f.dev[1]*tol &&
+         Math.abs(cr - f.mean[2]) < f.dev[2]*tol;
+}
+
+// Walk up each column until 3 non-floor pixels in a row
+function roadClear(p, f, tol) {
+  const bottom = H - 2, top = H*0.45|0;
   const columns = [];
-  const zones = [0, 1, 2].map(z => {
+  const zones = [0,1,2].map(z => {
     const values = [];
-    for (let i = 0; i < 10; i++) {
-      const x = Math.min(w - 1, (z + (i + 0.5) / 10) * w / 3 | 0);
-      const clear = columnClear(d, w, h, x, minDrop, range);
-      values.push(clear);
-      columns.push({ x: x / w, clear });
+    for (let i = 0; i < 12; i++) {
+      const x = ((z + (i + 0.5)/12) * W/3) | 0;
+      let y = bottom, miss = 0;
+      while (y > top && miss < 3) miss = isFloor(p, (y--*W + x)*4, f, tol) ? 0 : miss + 1;
+      const clear = Math.max(0, Math.min(1, (bottom - y - (miss === 3 ? 3 : 0)) / (bottom - top)));
+      values.push(clear); columns.push({ x, clear });
     }
     values.sort((a, b) => a - b);
-    return Math.round(values[2] * 100);        // cautious: 3rd worst of 10 columns
+    return Math.round(values[2]*100);          // cautious: 3rd worst of 12 columns
   });
   return { zones, columns };
 }
 
 // ---------- DECISION ----------
-function decide(left, centre, right, need, lastTurn, lastAction) {
-  const margin = lastTurn ? 10 : 0;            // need a clearly open road to stop turning
-  if (centre >= need + margin) return { action: "FORWARD", turning: null };
-  if (lastTurn) return { action: lastTurn, turning: lastTurn };   // keep same side
-  const side = left >= right ? "LEFT" : "RIGHT";
-  const allBlocked = left < need && centre < need && right < need;
-  if (allBlocked && lastAction !== "REVERSE") return { action: "REVERSE", turning: null };
-  return { action: side, turning: side };
+function decide([left, centre, right], need, s, now) {
+  if (now < s.reverseUntil) return "REVERSE";
+  if (centre >= need + (s.turning ? 10 : 0)) { s.turning = null; return "FORWARD"; }
+  if (s.turning) return s.turning;             // keep the same side until clear
+  s.turning = left >= right ? "LEFT" : "RIGHT";
+  if (left < need && right < need && centre < need) { s.reverseUntil = now + 400; return "REVERSE"; }
+  return s.turning;
 }
 
-async function look() {
-  const ctx = canvas.getContext("2d");
-  ctx.drawImage($("video"), 0, 0, canvas.width, canvas.height);
-  const { predicted_depth } = await depth(RawImage.fromCanvas(canvas));
-  const h = predicted_depth.dims.at(-2), w = predicted_depth.dims.at(-1);
-  return roadClear(predicted_depth.data, w, h, +$("sens").value);   // bigger value = nearer
-}
+// ---------- ONE CAMERA FRAME ----------
+function frame() {
+  video.requestVideoFrameCallback(frame);
+  const t0 = performance.now();
+  ctx.drawImage(video, 0, 0, W, H);
+  pixels = ctx.getImageData(0, 0, W, H).data;
 
-function paint({ zones, columns }, need) {
-  const view = $("view"), ctx = view.getContext("2d");
-  ctx.drawImage(canvas, 0, 0);
-  ctx.lineWidth = 5;
-  for (const c of columns) {                   // green line = road seen as clear
-    ctx.strokeStyle = "rgba(0,255,100,.7)";
-    ctx.beginPath();
-    ctx.moveTo(c.x * view.width, view.height * 0.95);
-    ctx.lineTo(c.x * view.width, view.height * (0.95 - 0.5 * c.clear));
-    ctx.stroke();
+  let action = held ?? "STOP";
+  if (floor) {
+    const need = +$("need").value;
+    const road = roadClear(pixels, floor, +$("tol").value);
+    if (running && !held) action = decide(road.zones, need, state, t0);
+
+    ctx.fillStyle = "#0f6";
+    for (const c of road.columns) ctx.fillRect(c.x, H - 2 - c.clear*H*0.54, 2, c.clear*H*0.54);
+    ["zl","zc","zr"].forEach((id, i) => {
+      $(id).textContent = ["L ","C ","R "][i] + road.zones[i] + "%";
+      $(id).style.background = road.zones[i] >= need ? "#2e7d32" : "#c62828";
+    });
   }
-  ctx.fillStyle = "#fff";
-  ctx.fillRect(view.width / 3, 0, 1, view.height);
-  ctx.fillRect(view.width * 2 / 3, 0, 1, view.height);
-  ["zl","zc","zr"].forEach((id, i) => {
-    $(id).textContent = ["L ", "C ", "R "][i] + zones[i] + "%";
-    $(id).style.background = zones[i] >= need ? "#2e7d32" : "#c62828";
-  });
+  if ((running || held) && !$("dry").checked) keep(action);
+  $("action").textContent = action;
+  if (running) status("Autonomous: " + (performance.now() - t0).toFixed(1) + " ms per frame");
 }
 
-// ---------- MOVE IN SHORT STEPS ----------
-async function step(action, ms, myRun) {
-  const end = performance.now() + ms;
-  while (running && run === myRun && performance.now() < end) {
-    await send(action);                        // repeat: ESP32 stops after 600 ms of silence
-    await sleep(Math.min(200, Math.max(0, end - performance.now())));
-  }
-  await send("STOP");
-}
-
-async function autoLoop(myRun) {
-  try {
-    if (!$("dry").checked) await send("CAM");
-    while (running && run === myRun) {
-      const need = +$("threshold").value;
-      const road = await look();               // robot stands still while thinking
-      if (!running || run !== myRun) break;
-      paint(road, need);
-
-      const result = decide(...road.zones, need, turning, lastAction);
-      lastAction = result.action;
-      turning = result.turning;
-      $("action").textContent = result.action;
-
-      if ($("dry").checked) await sleep(300);
-      else {
-        await step(result.action, +$(result.action === "FORWARD" ? "fwd" : "turn").value, myRun);
-        await sleep(150);                      // let the camera settle
-      }
-    }
-  } catch (e) {
-    status("Error: " + e.message); halt();
-  }
-}
-
+// ---------- BUTTONS ----------
 function halt() {
-  running = false; run++; turning = null; lastAction = null;
-  $("action").textContent = "STOP";
-  send("STOP").then(() => send("REMOTE")).catch(() => {});
+  running = false; held = null;
+  state = { turning: null, reverseUntil: 0 };
+  send("REMOTE");                              // firmware stops the motors
 }
 
-$("start").onclick = () => {
-  if (running) return;
-  running = true; status("Autonomous mode");
-  autoLoop(++run);
+$("learn").onclick = () => {
+  if (!pixels) return;
+  halt(); floor = learnFloor(pixels); ready(); status("Floor learned");
 };
-$("stop").onclick = () => { halt(); status("Stopped (remote mode)"); };
+$("start").onclick = () => { held = null; running = true; send("CAM"); };
+$("stop").onclick = () => { halt(); status("Stopped"); };
+$("dry").onchange = () => { halt(); ready(); };
+
+for (const button of document.querySelectorAll(".pad button")) {
+  button.onpointerdown = e => {
+    button.setPointerCapture(e.pointerId);
+    running = false; send("CAM"); held = button.dataset.cmd;
+  };
+  button.onpointerup = button.onpointercancel = () => { if (held) halt(); };
+  button.oncontextmenu = e => e.preventDefault();
+}
 document.addEventListener("visibilitychange", () => { if (document.hidden) halt(); });
 
-// ---------- CAMERA + AI MODEL ----------
+// ---------- CAMERA ----------
 try {
-  $("video").srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: 640, height: 480 } });
-  await $("video").play();
-  const tf = await import("https://cdn.jsdelivr.net/npm/@huggingface/transformers@3");
-  RawImage = tf.RawImage;
-  const adapter = await navigator.gpu?.requestAdapter();
-  const fast = adapter?.features.has("shader-f16");
-  depth = await tf.pipeline("depth-estimation", "onnx-community/depth-anything-v2-small",
-    fast ? { device: "webgpu", dtype: "fp16" } : { device: "wasm", dtype: "q8" });
-  status(fast ? "AI ready (GPU)" : "AI ready (CPU, slower)");
-  ready();
-} catch (e) { status("Setup failed: " + e.message); }
+  video.srcObject = await navigator.mediaDevices.getUserMedia(
+    { video: { facingMode: "environment", width: 640, height: 480, frameRate: { ideal: 60 } } });
+  await video.play();
+  video.requestVideoFrameCallback(frame);
+  status("Point at clear floor, then press Learn floor");
+} catch (e) { status("Camera: " + e.message); }
 </script>
 </body>
 </html>
