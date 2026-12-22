@@ -20,6 +20,7 @@
 <body>
 <h2>AI Robot</h2>
 <video id="video" autoplay playsinline muted></video>
+<canvas id="view" class="view" width="320" height="240"></canvas>
 <div class="zones"><div id="zl">L</div><div id="zc">C</div><div id="zr">R</div></div>
 <div id="action">STOP</div>
 <div id="status">Loading AI model...</div>
@@ -29,7 +30,8 @@
 <button id="stop">STOP</button>
 
 <label><input type="checkbox" id="dry"> Test mode (show decisions, do not move)</label>
-<label>Obstacle level: <span id="tv"></span><br><input type="range" id="threshold" min="0.3" max="1" step="0.01" value="0.7"></label>
+<label>Clear road needed to go forward (%): <span id="tv"></span><br><input type="range" id="threshold" min="20" max="90" step="5" value="50"></label>
+<label>Road edge sensitivity: <span id="sv"></span><br><input type="range" id="sens" min="0.01" max="0.12" step="0.005" value="0.04"></label>
 <label>Forward step (ms): <span id="fv"></span><br><input type="range" id="fwd" min="150" max="800" step="50" value="350"></label>
 <label>Turn step (ms): <span id="nv"></span><br><input type="range" id="turn" min="100" max="600" step="50" value="250"></label>
 
@@ -43,10 +45,10 @@ const canvas = document.createElement("canvas");
 canvas.width = 320; canvas.height = 240;
 
 let characteristic = null, depth = null, RawImage = null;
-let running = false, run = 0, turning = null;
+let running = false, run = 0, turning = null, lastAction = null;
 let queue = Promise.resolve();
 
-for (const [s, o] of [["threshold","tv"],["fwd","fv"],["turn","nv"]]) {
+for (const [s, o] of [["threshold","tv"],["sens","sv"],["fwd","fv"],["turn","nv"]]) {
   const show = () => $(o).textContent = $(s).value;
   $(s).oninput = show; show();
 }
@@ -75,43 +77,77 @@ $("connect").onclick = async () => {
   } catch (e) { status("Bluetooth: " + e.message); }
 };
 
+// ---------- CLEAR ROAD ----------
+// Floor gets steadily farther as we look up the picture. An obstacle stands
+// upright, so its depth stops changing: that is where the road ends.
+function columnClear(d, w, h, x, minDrop, range) {
+  const bottom = h * 0.95 | 0, top = h * 0.45 | 0;
+  const win = Math.max(2, h * 0.08 | 0);
+  const at = y => {                            // average 3 rows to reduce noise
+    return (d[(y - 1) * w + x] + d[y * w + x] + d[(y + 1) * w + x]) / 3;
+  };
+  let y = bottom;
+  while (y > top && (at(y) - at(y - win)) / range >= minDrop) y -= 2;
+  return Math.min(1, (bottom - y) / (bottom - top));
+}
+
+// Returns [left, centre, right] clear road in percent, plus each column for drawing
+function roadClear(d, w, h, minDrop) {
+  let min = Infinity, max = -Infinity;
+  for (const v of d) { if (v < min) min = v; if (v > max) max = v; }
+  const range = max - min || 1;
+
+  const columns = [];
+  const zones = [0, 1, 2].map(z => {
+    const values = [];
+    for (let i = 0; i < 10; i++) {
+      const x = Math.min(w - 1, (z + (i + 0.5) / 10) * w / 3 | 0);
+      const clear = columnClear(d, w, h, x, minDrop, range);
+      values.push(clear);
+      columns.push({ x: x / w, clear });
+    }
+    values.sort((a, b) => a - b);
+    return Math.round(values[2] * 100);        // cautious: 3rd worst of 10 columns
+  });
+  return { zones, columns };
+}
+
 // ---------- DECISION ----------
-// Scores are "how near" each zone looks compared with the floor just ahead.
-function decide(left, centre, right, limit, lastTurn) {
-  const margin = lastTurn ? 0.08 : 0;          // need a clearly open path to stop turning
-  if (centre < limit - margin) return { action: "FORWARD", turning: null };
-  if (lastTurn) return { action: lastTurn, turning: lastTurn };   // keep same side, no left-right shaking
-  const side = left <= right ? "LEFT" : "RIGHT";
-  if (left >= limit && centre >= limit && right >= limit) return { action: "REVERSE", turning: null };
+function decide(left, centre, right, need, lastTurn, lastAction) {
+  const margin = lastTurn ? 10 : 0;            // need a clearly open road to stop turning
+  if (centre >= need + margin) return { action: "FORWARD", turning: null };
+  if (lastTurn) return { action: lastTurn, turning: lastTurn };   // keep same side
+  const side = left >= right ? "LEFT" : "RIGHT";
+  const allBlocked = left < need && centre < need && right < need;
+  if (allBlocked && lastAction !== "REVERSE") return { action: "REVERSE", turning: null };
   return { action: side, turning: side };
 }
 
-function median(data, width, x0, x1, y0, y1) {
-  const values = [];
-  for (let y = y0; y < y1; y += 4)
-    for (let x = x0; x < x1; x += 4) values.push(data[y * width + x]);
-  values.sort((a, b) => a - b);
-  return values[values.length >> 1];
-}
-
 async function look() {
-  canvas.getContext("2d").drawImage($("video"), 0, 0, canvas.width, canvas.height);
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage($("video"), 0, 0, canvas.width, canvas.height);
   const { predicted_depth } = await depth(RawImage.fromCanvas(canvas));
-  const d = predicted_depth.data;              // bigger value = nearer
   const h = predicted_depth.dims.at(-2), w = predicted_depth.dims.at(-1);
-
-  let min = Infinity;
-  for (const v of d) if (v < min) min = v;
-
-  const floor = median(d, w, w*0.25|0, w*0.75|0, h*0.88|0, h) - min || 1;
-  const zone = (a, b) => (median(d, w, w*a|0, w*b|0, h*0.40|0, h*0.70|0) - min) / floor;
-  return [zone(0, 0.33), zone(0.33, 0.67), zone(0.67, 1)];
+  return roadClear(predicted_depth.data, w, h, +$("sens").value);   // bigger value = nearer
 }
 
-function paint(scores, limit) {
+function paint({ zones, columns }, need) {
+  const view = $("view"), ctx = view.getContext("2d");
+  ctx.drawImage(canvas, 0, 0);
+  ctx.lineWidth = 5;
+  for (const c of columns) {                   // green line = road seen as clear
+    ctx.strokeStyle = "rgba(0,255,100,.7)";
+    ctx.beginPath();
+    ctx.moveTo(c.x * view.width, view.height * 0.95);
+    ctx.lineTo(c.x * view.width, view.height * (0.95 - 0.5 * c.clear));
+    ctx.stroke();
+  }
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(view.width / 3, 0, 1, view.height);
+  ctx.fillRect(view.width * 2 / 3, 0, 1, view.height);
   ["zl","zc","zr"].forEach((id, i) => {
-    $(id).textContent = scores[i].toFixed(2);
-    $(id).style.background = scores[i] >= limit ? "#c62828" : "#2e7d32";
+    $(id).textContent = ["L ", "C ", "R "][i] + zones[i] + "%";
+    $(id).style.background = zones[i] >= need ? "#2e7d32" : "#c62828";
   });
 }
 
@@ -129,12 +165,13 @@ async function autoLoop(myRun) {
   try {
     if (!$("dry").checked) await send("CAM");
     while (running && run === myRun) {
-      const limit = +$("threshold").value;
-      const scores = await look();             // robot stands still while thinking
+      const need = +$("threshold").value;
+      const road = await look();               // robot stands still while thinking
       if (!running || run !== myRun) break;
-      paint(scores, limit);
+      paint(road, need);
 
-      const result = decide(...scores, limit, turning);
+      const result = decide(...road.zones, need, turning, lastAction);
+      lastAction = result.action;
       turning = result.turning;
       $("action").textContent = result.action;
 
@@ -150,7 +187,7 @@ async function autoLoop(myRun) {
 }
 
 function halt() {
-  running = false; run++; turning = null;
+  running = false; run++; turning = null; lastAction = null;
   $("action").textContent = "STOP";
   send("STOP").then(() => send("REMOTE")).catch(() => {});
 }
